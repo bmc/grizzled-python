@@ -44,6 +44,11 @@ file-like object. Neither one opens or closes the caller's objects on the
 caller's behalf; the included files, however, are opened and closed by
 `Includer`.
 
+# Limitations
+
+The source file is read eagerly into memory, so very large source files
+can cause memory bloat.
+
 # Examples
 
 Expand a file containing include directives, then read the result:
@@ -154,6 +159,7 @@ class Includer(TextIOBase):
         encoding: str = "utf-8",
         before_include: str | None = None,
         after_include: str | None = None,
+        normalize_include_paths: bool = True,
     ):
         """
         Create a new `Includer` object.
@@ -173,6 +179,12 @@ class Includer(TextIOBase):
         :param after_include: Text to insert after each included file, if any.
             If the text includes the string $FILE or ${FILE}, it will be
             replaced with the name of the included file.
+        :param normalize_include_paths: If `True` (the default), then all
+            include file references returned by the `includes()` method
+            are normalized via `os.path.realpath()`. If `False`, then
+            they are returned as encountered, meaning that an include of
+            `a.txt` will look different from an include of `./a.txt`, even
+            though they're really the same file.
         :raises IncludeError: If an error occurs while processing includes.
         """
         super().__init__()
@@ -183,6 +195,8 @@ class Includer(TextIOBase):
         self._before_include = before_include
         self._after_include = after_include
         self._name = getattr(source, "name", None)
+        self._included_paths: list[str] = []
+        self._normalize_include_paths = normalize_include_paths
 
         buf: list[str] = []
         self._process_includes(source, self._name, buf, 1)
@@ -295,6 +309,32 @@ class Includer(TextIOBase):
                 break
 
         return lines
+
+    def includes(self: Self, keep_duplicates: bool = True) -> list[str]:
+        """
+        Get a list of the included files, including nested includes. The order
+        of the items in the list will be the order in which the includes are
+        encountered. By default, a file included more than once appears in the
+        list once per inclusion; if `keep_duplicates` is `False`, it appears
+        only once, at its first inclusion. By default, each path is normalized
+        with `os.path.realpath()`, so different references to the same file
+        (e.g., "a.txt" and "./a.txt", or a symbolic link and its target) are
+        treated as the same file. If you don't want this normalization
+        behavior, specify `normalize_include_paths=False` on the `Includer`
+        constructor.
+
+        :param keep_duplicates: Don't remove duplicates. Defaults to `True`.
+        :return: A list of the referenced include files
+        :raises ValueError: If the `Includer` is closed.
+        """
+        self._check_open()
+        result: list[str] = []
+        for inc in self._included_paths:
+            if (inc in result) and (not keep_duplicates):
+                continue
+            result.append(inc)
+
+        return result
 
     def __iter__(self) -> Iterator[str]:
         """An `Includer` is its own iterator."""
@@ -452,7 +492,12 @@ class Includer(TextIOBase):
         # closing it; opening it in a "with" block here would hand back an
         # already-closed file.
         try:
-            return (open(name_to_open, encoding=self._encoding), name_to_open)
+            f = open(name_to_open, encoding=self._encoding)
+            if self._normalize_include_paths:
+                self._included_paths.append(os.path.realpath(name_to_open))
+            else:
+                self._included_paths.append(name_to_open)
+            return f, name_to_open
         except OSError as e:
             raise IncludeError(f'Unable to open "{name_to_open}": {e}') from e
 
